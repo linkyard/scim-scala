@@ -4,6 +4,7 @@ import ch.linkyard.scim.model.Codecs.given
 import ch.linkyard.scim.model.User.Root
 import io.circe.Decoder.Result
 import io.circe.Json
+import io.circe.JsonObject
 import io.circe.generic.auto.*
 import io.circe.syntax.*
 
@@ -14,12 +15,13 @@ import java.util.Locale
 
 case class User(json: Json) extends ExtensibleModel[Root]:
   def schema: Schema = Schema.User
-  lazy val root: Result[Root] = json.as[Root]
+  lazy val root: Result[Root] = User.normalizeJson(json).as[Root]
   def rootOrDefault: Root = root.toOption.getOrElse(Root.fallback)
 
   override def asJson(base: URI): Json =
+    val normalized = User.normalizeJson(json)
     root.toOption.map(root => root.metaOrDefault.resolveLocation(base))
-      .fold(json)(meta => json.deepMerge(Json.obj("meta" -> meta.asJson)))
+      .fold(normalized)(meta => normalized.deepMerge(Json.obj("meta" -> meta.asJson)))
       .deepDropNullValues
 
   override def meta: Meta = rootOrDefault.metaOrDefault
@@ -28,6 +30,46 @@ case class User(json: Json) extends ExtensibleModel[Root]:
 
 object User:
   def apply(root: Root): User = User(root.asJson.deepDropNullValues)
+
+  private[scim] def normalizeJson(json: Json): Json =
+    json.asObject.fold(json)(obj => liftManager(coerceBoolKeys(obj)))
+
+  private def coerceBoolKeys(obj: JsonObject): JsonObject =
+    JsonObject.fromIterable(obj.toList.map {
+      case (k, v) if k.equalsIgnoreCase("active") || k.equalsIgnoreCase("primary") =>
+        k -> coerceBoolJson(v)
+      case (k, v) =>
+        k -> v.asArray.map(arr => Json.fromValues(arr.map(coerceNested)))
+          .orElse(v.asObject.map(o => Json.fromJsonObject(coerceBoolKeys(o))))
+          .getOrElse(v)
+    })
+
+  private def coerceNested(json: Json): Json =
+    json.asObject.fold(json)(o => Json.fromJsonObject(coerceBoolKeys(o)))
+
+  private def coerceBoolJson(value: Json): Json =
+    value.asBoolean.map(Json.fromBoolean)
+      .orElse(value.asString.collect {
+        case s if s.equalsIgnoreCase("true")  => Json.fromBoolean(true)
+        case s if s.equalsIgnoreCase("false") => Json.fromBoolean(false)
+      })
+      .getOrElse(value)
+
+  private def liftManager(obj: JsonObject): Json = {
+    val urn = Schema.EnterpriseUser.asString
+    obj("manager") match
+      case Some(mgr) if mgr.isNull => Json.fromJsonObject(obj.remove("manager"))
+      case Some(mgr) =>
+        val ent = obj(urn).flatMap(_.asObject).getOrElse(JsonObject.empty)
+        val merged = if ent("manager").exists(m => !m.isNull) then ent else ent.add("manager", mgr)
+        val withEnt = obj.remove("manager").add(urn, Json.fromJsonObject(merged))
+        val withSchemas = withEnt("schemas").flatMap(_.asArray) match
+          case Some(schemas) if !schemas.exists(_.asString.contains(urn)) =>
+            withEnt.add("schemas", Json.fromValues(schemas :+ Json.fromString(urn)))
+          case _ => withEnt
+        Json.fromJsonObject(withSchemas)
+      case None => Json.fromJsonObject(obj)
+  }
 
   def userMeta(
     id: String,

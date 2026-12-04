@@ -238,11 +238,9 @@ object PatchOp:
       whole: Option[Json],
     ): Either[String, Json] =
       whole.flatMap(_.asObject).map(o => Json.fromJsonObject(o.deepMerge(JsonObject.fromIterable(extra))))
-        .orElse {
-          equalities(filter).map { fields =>
-            Json.fromFields(fields ++ extra)
-          }
-        }
+        .orElse(equalities(filter).map(fields => Json.fromFields(fields ++ extra)))
+        .orElse(whole)
+        .orElse(Option.when(extra.nonEmpty)(Json.fromFields(extra)))
         .toRight("filter yielded no match and cannot be treated as add")
 
     private def equalities(filter: Filter): Option[Map[String, Json]] = filter match
@@ -280,6 +278,7 @@ object PatchOp:
 
   case class Operation(op: OperationType, path: Option[AttributeSelector], value: Option[Json]):
     def applyTo(defaultSchema: Schema)(json: Json): Either[String, Json] =
+      val path = relocateManagerPath(defaultSchema, this.path)
       for
         coerced <- coerceBooleans(path, value.getOrElse(Json.Null))
         normalized = normalizeManager(path, coerced)
@@ -296,7 +295,9 @@ object PatchOp:
               context.copy(value = Json.Null),
             )
           else op.execute(json, context)
-      yield result
+      yield
+        if isManager(path) then result.mapObject(_.remove("manager"))
+        else result
   end Operation
 
   private def isBooleanAttribute(path: AttributeSelector): Boolean =
@@ -329,6 +330,20 @@ object PatchOp:
 
   private def isManager(path: Option[AttributeSelector]): Boolean =
     path.exists(p => p.name.equalsIgnoreCase("manager") && p.subAttribute.isEmpty)
+
+  private def relocateManagerPath(
+    defaultSchema: Schema,
+    path: Option[AttributeSelector],
+  ): Option[AttributeSelector] =
+    if defaultSchema != Schema.User then path
+    else
+      path.map {
+        case ap: AttributePath if ap.name.equalsIgnoreCase("manager") =>
+          ap.copy(schema = Some(Schema.EnterpriseUser))
+        case ap: FilteredAttributePath if ap.name.equalsIgnoreCase("manager") =>
+          ap.copy(schema = Some(Schema.EnterpriseUser))
+        case other => other
+      }
 
   private def normalizeManager(path: Option[AttributeSelector], value: Json): Json =
     if !isManager(path) then value

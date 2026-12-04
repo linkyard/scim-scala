@@ -613,8 +613,9 @@ class PatchOpSpec extends AnyFunSpec with Checkers with Matchers with OptionValu
             |""".stripMargin
         )
         val withManager = add.applyTo(Schema.User)(Jsons.userMinimal).getOrElse(fail())
-        withManager.hcursor.downField("manager").downField("value").as[String].toOption.value should
+        User(withManager).rootOrDefault.enterprise.value.manager.value.value should
           be("00aa00aa-bb11-cc22-dd33-44ee44ee44ee")
+        withManager.hcursor.downField("manager").succeeded should be(false)
 
         val clear = patchOp(
           """
@@ -625,6 +626,7 @@ class PatchOpSpec extends AnyFunSpec with Checkers with Matchers with OptionValu
             |""".stripMargin
         )
         val after = clear.applyTo(Schema.User)(withManager).getOrElse(fail())
+        User(after).rootOrDefault.enterprise.flatMap(_.manager) should be(None)
         after.hcursor.downField("manager").succeeded should be(false)
       }
 
@@ -674,9 +676,26 @@ class PatchOpSpec extends AnyFunSpec with Checkers with Matchers with OptionValu
             |""".stripMargin
         )
         val json = patch.applyTo(Schema.User)(Jsons.userMinimal).getOrElse(fail())
-        json.hcursor.downField("manager").downField("value").as[String].toOption.value should
-          be("00aa00aa-bb11-cc22-dd33-44ee44ee44ee")
-        json.hcursor.downField("manager").focus.value.isArray should be(false)
+        val manager = User(json).rootOrDefault.enterprise.value.manager.value
+        manager.value should be("00aa00aa-bb11-cc22-dd33-44ee44ee44ee")
+        json.hcursor.downField("manager").succeeded should be(false)
+      }
+
+      it("should add from a non-eq filter when nothing matches") {
+        val patch = patchOp(
+          """
+            |{
+            |  "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            |  "Operations": [{
+            |    "op": "Replace",
+            |    "path": "emails[type ne \"work\"].value",
+            |    "value": "other@example.com"
+            |  }]
+            |}
+            |""".stripMargin
+        )
+        val after = User(patch.applyTo(Schema.User)(Jsons.userMinimal).getOrElse(fail())).rootOrDefault
+        after.emails.value.map(_.value) should contain(Some("other@example.com"))
       }
     }
   }

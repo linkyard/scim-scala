@@ -1,6 +1,7 @@
 package ch.linkyard.scim.model
 
 import io.circe.Json
+import io.circe.parser
 import org.scalatest.OptionValues
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -93,6 +94,18 @@ class UserSpec extends AnyFunSpec with Matchers with OptionValues {
         $ref = Some("../Users/26118915-6090-4610-87e4-49d8ca9f808d"),
         displayName = Some("John Smith"),
       ))
+    }
+
+    it("should decode string False for active") {
+      val json = parser.parse("""{"userName":"a","active":"False"}""").getOrElse(fail())
+      User(json).rootOrDefault.active.value should be(false)
+    }
+
+    it("should lift top-level manager into the enterprise extension") {
+      val json = parser.parse(
+        """{"userName":"a","manager":{"value":"mgr-1"}}"""
+      ).getOrElse(fail())
+      User(json).rootOrDefault.enterprise.value.manager.value.value should be("mgr-1")
     }
 
     it("should serialize roundtrip to json without changing") {

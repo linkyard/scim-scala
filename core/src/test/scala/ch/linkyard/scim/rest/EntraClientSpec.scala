@@ -479,16 +479,16 @@ class EntraClientSpec extends AnyFunSpec with Matchers with OptionValues with Be
         """[{"op":"Add","path":"manager","value":[{"$ref":null,"value":"00aa00aa-bb11-cc22-dd33-44ee44ee44ee"}]}]""",
       )
       r.status should be(200)
-      r.body.value.hcursor.downField("manager").downField("value").as[String].toOption.value should
+      r.body.value.as[User].value.rootOrDefault.enterprise.value.manager.value.value should
         be("00aa00aa-bb11-cc22-dd33-44ee44ee44ee")
-      r.body.value.hcursor.downField("manager").focus.value.isArray should be(false)
+      r.body.value.hcursor.downField("manager").succeeded should be(false)
     }
 
     it("should add manager from a bare id string") {
       val id = createUser().id.value
       val r = patchUser(id, """[{"op":"Add","path":"manager","value":"00aa00aa-bb11-cc22-dd33-44ee44ee44ee"}]""")
       r.status should be(200)
-      r.body.value.hcursor.downField("manager").downField("value").as[String].toOption.value should
+      r.body.value.as[User].value.rootOrDefault.enterprise.value.manager.value.value should
         be("00aa00aa-bb11-cc22-dd33-44ee44ee44ee")
     }
 
@@ -497,7 +497,20 @@ class EntraClientSpec extends AnyFunSpec with Matchers with OptionValues with Be
       patchUser(id, """[{"op":"Add","path":"manager","value":"00aa00aa-bb11-cc22-dd33-44ee44ee44ee"}]""")
       val r = patchUser(id, """[{"op":"Replace","path":"manager","value":""}]""")
       r.status should be(200)
+      r.body.value.as[User].value.rootOrDefault.enterprise.flatMap(_.manager) should be(None)
       r.body.value.hcursor.downField("manager").succeeded should be(false)
+    }
+
+    it("should create a user with string active False") {
+      val r = api.user.post(
+        root,
+        Map.empty,
+        body = body(
+          """{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"userName":"inactive@example.com","active":"False"}"""
+        ),
+      )
+      r.status should be(201)
+      r.body.value.as[User].value.rootOrDefault.active.value should be(false)
     }
 
     it("should remove only the listed group member (value array, no filter)") {

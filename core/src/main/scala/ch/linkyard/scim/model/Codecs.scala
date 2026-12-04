@@ -59,7 +59,7 @@ object Codecs {
   given Codec[ListResponse] = deriveCodec
   given Codec[ServiceProviderConfiguration] = deriveCodec
 
-  given Decoder[User] = Decoder.decodeJson.map(User.apply)
+  given Decoder[User] = Decoder.decodeJson.map(j => User(User.normalizeJson(j)))
   given Decoder[Group] = Decoder.decodeJson.map(Group.apply)
   given Codec[Group.Member] = deriveCodec
 
