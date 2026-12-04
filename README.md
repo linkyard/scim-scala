@@ -12,8 +12,15 @@ Then implement the SPI (see package `scim.spi`) and expose the rest interface in
 You need to implement:
 
 - UserStore: CRUD and search users
-- GroupStore: CRUD and search groups and group memberships
+- GroupStore: CRUD and search groups (`includeMembers` is false when the request excludes `members`)
 - A glue layer for the REST resources (user, group, schemas, resourceType, serviceProviderConfig)
+
+IdP store requirements (filters, uniqueness, performance):
+
+- [Entra ID](docs/entra.md)
+- [Okta](docs/okta.md)
+- [WorkOS](docs/workos.md)
+- [OneLogin](docs/onelogin.md)
 
 ## Publish to maven central
 
