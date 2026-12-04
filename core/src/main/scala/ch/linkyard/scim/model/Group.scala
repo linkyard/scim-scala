@@ -45,11 +45,11 @@ object Group:
 
   case class Root(
     id: Option[String],
+    externalId: Option[String] = None,
     displayName: String,
     members: Option[Seq[Member]] = None,
     meta: Option[Meta] = None,
     schemas: Option[List[String]] = Some(List(Schema.Group.asString)),
-    externalId: Option[String] = None,
   ):
     def metaOrDefault: Meta = groupMeta(id.getOrElse(""))
   object Root:

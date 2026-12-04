@@ -8,8 +8,15 @@ import ch.linkyard.scim.spi.SpiError.DoesNotExist
 import ch.linkyard.scim.spi.SpiError.UpdateError
 
 trait GroupStore[F[_]]:
-  def get(id: String): F[Either[DoesNotExist, Group]]
-  def search(filter: Filter, paging: Paging, sorting: Option[Sorting]): F[SearchResult[Group]]
+  def get(id: String, includeMembers: Boolean): F[Either[DoesNotExist, Group]]
+
+  def search(
+    filter: Filter,
+    paging: Paging,
+    sorting: Option[Sorting],
+    includeMembers: Boolean,
+  ): F[SearchResult[Group]]
+
   def create(group: Group): F[Either[CreationError, Group]]
   def update(group: Group): F[Either[UpdateError, Group]]
   def delete(id: String): F[Either[DoesNotExist, Unit]]

@@ -80,13 +80,26 @@ object MockStore {
     override protected def duplicate(a: Group, b: Group): Boolean =
       a.rootOrDefault.displayName == b.rootOrDefault.displayName
     override protected implicit def decoder: Decoder[Group] = Codecs.given_Decoder_Group
+
+    override def get(id: String, includeMembers: Boolean): Either[DoesNotExist, Group] =
+      get(id).map(withMembers(_, includeMembers))
+
+    override def search(
+      filter: Filter,
+      paging: Paging,
+      sorting: Option[Sorting],
+      includeMembers: Boolean,
+    ): SearchResult[Group] = {
+      val result = search(filter, paging, sorting)
+      SearchResult(result.results.map(withMembers(_, includeMembers)), result.totalCount)
+    }
+
+    private def withMembers(group: Group, includeMembers: Boolean): Group =
+      if includeMembers then group
+      else Group(group.rootOrDefault.copy(members = None))
   }
-  trait MockOptimizedGroupStore extends GroupStore[Id] with MockStore[Group] {
+  trait MockOptimizedGroupStore extends MockGroupStore {
     var wasOptimized = false
-    override protected def schema = Schema.Group
-    override protected def duplicate(a: Group, b: Group): Boolean =
-      a.rootOrDefault.displayName == b.rootOrDefault.displayName
-    override protected implicit def decoder: Decoder[Group] = Codecs.given_Decoder_Group
 
     override def addToGroup(groupId: String, members: Set[Group.Member]): Option[Id[Either[UpdateError, Unit]]] = Some {
       wasOptimized = true

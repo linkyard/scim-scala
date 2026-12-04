@@ -13,13 +13,15 @@ private class GroupResource[F[_]: Monad](urlConfig: UrlConfig)(using store: Grou
   private def pure[A]: A => F[A] = Monad[F].pure
 
   override def get(subPath: Path, queryParams: QueryParams): F[Response] =
-    Helpers.Get.retrieve(subPath, urlConfig.base, queryParams)(store.get)
-      .orElse(Helpers.Get.search(subPath, queryParams, urlConfig.base)(store.search))
+    Helpers.Get.retrieve(subPath, urlConfig.base, queryParams)(id =>
+      store.get(id, includeMembers = Helpers.includeMembers(queryParams))
+    )
+      .orElse(Helpers.Get.searchGroups(subPath, queryParams, urlConfig.base)(store.search))
       .getOrElse(pure(Response.notImplemented))
 
   override def post(subPath: Path, queryParams: QueryParams, body: Json): F[Response] =
     Helpers.Post.create(subPath, body, urlConfig.base)(store.create)
-      .orElse(Helpers.Post.search(subPath, body, urlConfig.base)(store.search))
+      .orElse(Helpers.Post.searchGroups(subPath, body, urlConfig.base)(store.search))
       .getOrElse(pure(Response.notImplemented))
 
   override def put(subPath: Path, queryParams: QueryParams, body: Json): F[Response] =
@@ -36,5 +38,8 @@ private class GroupResource[F[_]: Monad](urlConfig: UrlConfig)(using store: Grou
       store.addToGroup,
       store.removeFromGroup,
     )
-      .orElse(Helpers.Patch.patchViaJson(subPath, body, urlConfig.base)(store.get, store.update))
+      .orElse(Helpers.Patch.patchViaJson(subPath, body, urlConfig.base)(
+        id => store.get(id, includeMembers = true),
+        store.update,
+      ))
       .getOrElse(pure(Response.notImplemented))

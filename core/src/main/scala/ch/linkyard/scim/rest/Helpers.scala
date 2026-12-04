@@ -6,6 +6,7 @@ import cats.implicits.*
 import ch.linkyard.scim.model.Codecs.given
 import ch.linkyard.scim.model.ExtensibleModel
 import ch.linkyard.scim.model.Filter
+import ch.linkyard.scim.model.Group
 import ch.linkyard.scim.model.Filter.AFilter
 import ch.linkyard.scim.model.Filter.AttributePath
 import ch.linkyard.scim.model.Filter.Comparison.Equal
@@ -41,6 +42,13 @@ private object Helpers:
   type Id = String
 
   type QueryFun[F[_], A] = (Filter, Paging, Option[Sorting]) => F[SearchResult[A]]
+  type GroupQueryFun[F[_]] = (Filter, Paging, Option[Sorting], Boolean) => F[SearchResult[Group]]
+
+  def includeMembers(queryParams: QueryParams): Boolean =
+    includeMembers(csv(queryParams.get("excludedAttributes")))
+
+  private def includeMembers(excludedAttributes: Option[Seq[String]]): Boolean =
+    !excludedAttributes.getOrElse(Nil).exists(_.equalsIgnoreCase("members"))
 
   object Get {
     def retrieve[F[_]: Applicative, A <: JsonModel](
@@ -67,6 +75,21 @@ private object Helpers:
       queryParams: QueryParams,
       base: URI,
     )(query: QueryFun[F, A]): Option[F[Response]] =
+      runSearch(subPath, queryParams, base, (f, p, s, _) => query(f, p, s))
+
+    def searchGroups[F[_]: Applicative](
+      subPath: Path,
+      queryParams: QueryParams,
+      base: URI,
+    )(query: GroupQueryFun[F]): Option[F[Response]] =
+      runSearch(subPath, queryParams, base, query)
+
+    private def runSearch[F[_]: Applicative, A <: JsonModel](
+      subPath: Path,
+      queryParams: QueryParams,
+      base: URI,
+      query: (Filter, Paging, Option[Sorting], Boolean) => F[SearchResult[A]],
+    ): Option[F[Response]] =
       if subpathToId(subPath).isEmpty then
         Some {
           (for
@@ -117,6 +140,21 @@ private object Helpers:
       body: Json,
       base: URI,
     )(query: QueryFun[F, A]): Option[F[Response]] =
+      runSearch(subPath, body, base, (f, p, s, _) => query(f, p, s))
+
+    def searchGroups[F[_]: Applicative](
+      subPath: Path,
+      body: Json,
+      base: URI,
+    )(query: GroupQueryFun[F]): Option[F[Response]] =
+      runSearch(subPath, body, base, query)
+
+    private def runSearch[F[_]: Applicative, A <: JsonModel](
+      subPath: Path,
+      body: Json,
+      base: URI,
+      query: (Filter, Paging, Option[Sorting], Boolean) => F[SearchResult[A]],
+    ): Option[F[Response]] =
       if subPath.headOption.contains(".search") then
         Some {
           if subPath.size > 1 then Applicative[F].pure(Response.notFound)
@@ -243,14 +281,14 @@ private object Helpers:
     Some(subPath.mkString("/")).filter(_.nonEmpty)
 
   private def executeQueryRequest[F[_]: Applicative, A <: JsonModel](
-    query: QueryFun[F, A],
+    query: (Filter, Paging, Option[Sorting], Boolean) => F[SearchResult[A]],
     base: URI,
   )(request: SearchRequest) = {
     val filter = request.filter.getOrElse(NoFilter)
     val paging =
       Paging(start = request.startIndex.map(_ - 1).map(_ max 0).getOrElse(0), maxResults = request.count.map(_ max 1))
     val sorting = request.sortBy.map(by => Sorting(by, request.sortOrder.getOrElse(SortOrder.default)))
-    query(filter, paging, sorting)
+    query(filter, paging, sorting, includeMembers(request.excludedAttributes))
       .map { result =>
         ListResponse(
           totalResults = result.totalCount,

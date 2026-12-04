@@ -1,10 +1,14 @@
 package ch.linkyard.scim.rest
 
 import cats.Id
+import ch.linkyard.scim.model.Filter
 import ch.linkyard.scim.model.Group
 import ch.linkyard.scim.model.Group.Member
 import ch.linkyard.scim.model.Jsons
 import ch.linkyard.scim.rest.TestHelpers.*
+import ch.linkyard.scim.spi.Paging
+import ch.linkyard.scim.spi.SearchResult
+import ch.linkyard.scim.spi.Sorting
 import io.circe.parser.parse
 import org.scalatest.OptionValues
 import org.scalatest.compatible.Assertion
@@ -256,6 +260,48 @@ class GroupResourceSpec extends AnyFunSpec with Matchers with OptionValues {
 
     describe("optimized add/remove Member") {
       tests(withResourceOptimized)
+    }
+
+    describe("includeMembers") {
+      it("should pass includeMembers=false on GET and list when excludedAttributes=members") {
+        var getFlag: Option[Boolean] = None
+        var searchFlag: Option[Boolean] = None
+        implicit val store: MockStore.MockGroupStore = new MockStore.MockGroupStore {
+          override def get(id: String, includeMembers: Boolean) = {
+            getFlag = Some(includeMembers)
+            get(id)
+          }
+          override def search(
+            filter: Filter,
+            paging: Paging,
+            sorting: Option[Sorting],
+            includeMembers: Boolean,
+          ): SearchResult[Group] = {
+            searchFlag = Some(includeMembers)
+            search(filter, paging, sorting)
+          }
+        }
+        store.content = Seq(group1)
+        val rest = new GroupResource[Id](UrlConfig("https://host.local"))
+        rest.get(Seq("g1"), Map("excludedAttributes" -> "members")).status should be(200)
+        getFlag.value should be(false)
+        rest.get(Seq.empty, Map("excludedAttributes" -> "members")).status should be(200)
+        searchFlag.value should be(false)
+      }
+
+      it("should pass includeMembers=true when members are not excluded") {
+        var getFlag: Option[Boolean] = None
+        implicit val store: MockStore.MockGroupStore = new MockStore.MockGroupStore {
+          override def get(id: String, includeMembers: Boolean) = {
+            getFlag = Some(includeMembers)
+            get(id)
+          }
+        }
+        store.content = Seq(group1)
+        val rest = new GroupResource[Id](UrlConfig("https://host.local"))
+        rest.get(Seq("g1"), Map.empty).status should be(200)
+        getFlag.value should be(true)
+      }
     }
   }
 

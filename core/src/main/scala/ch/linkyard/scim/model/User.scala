@@ -48,6 +48,7 @@ object User:
   case class Root(
     userName: String,
     id: Option[String],
+    externalId: Option[String] = None,
     meta: Option[Meta] = None,
     name: Option[Name] = None,
     displayName: Option[String] = None,
@@ -70,7 +71,6 @@ object User:
     x509Certificates: Option[Seq[SimpleValue]] = None,
     `urn:ietf:params:scim:schemas:extension:enterprise:2.0:User`: Option[EnterpriseUser] = None,
     schemas: Option[List[String]] = Some(List(Schema.User.asString)),
-    externalId: Option[String] = None,
   ):
     def enterprise: Option[EnterpriseUser] = `urn:ietf:params:scim:schemas:extension:enterprise:2.0:User`
     def metaOrDefault: Meta = userMeta(id.getOrElse(userName))
