@@ -1,11 +1,6 @@
 package ch.linkyard.scim.rest
 
-import cats.*
-import io.circe.parser.parse
-import org.scalatest.BeforeAndAfterEach
-import org.scalatest.OptionValues
-import org.scalatest.funspec.AnyFunSpec
-import org.scalatest.matchers.should.Matchers
+import cats.Id
 import ch.linkyard.scim.model.Codecs.given
 import ch.linkyard.scim.model.Group
 import ch.linkyard.scim.model.ListResponse
@@ -14,18 +9,30 @@ import ch.linkyard.scim.rest.MockStore.MockOptimizedGroupStore
 import ch.linkyard.scim.rest.MockStore.MockUserStore
 import ch.linkyard.scim.rest.Resource.Path
 import ch.linkyard.scim.rest.TestHelpers.*
+import io.circe.Json
+import io.circe.parser.parse
+import org.scalatest.BeforeAndAfterEach
+import org.scalatest.OptionValues
+import org.scalatest.funspec.AnyFunSpec
+import org.scalatest.matchers.should.Matchers
 
-import java.net.URI
-
-/** Simulates calls as done by OneLogin as of 2020-03-21. */
+/** OneLogin SCIM provisioning client.
+  *
+  * Flows and payloads from:
+  *   - https://developers.onelogin.com/docs/scim/implement-scim-api/
+  *   - https://developers.onelogin.com/docs/scim/define-user-schema/
+  *   - https://developers.onelogin.com/docs/scim/test-your-scim/
+  *
+  * Official samples still use SCIM 1.0 schema URNs. This library is SCIM 2.0, so
+  * tests use the documented request shapes with `urn:ietf:params:scim:schemas:core:2.0:*`
+  * and RFC 7644 PatchOp (as observed from OneLogin in 2020).
+  */
 class OneLoginClientSpec extends AnyFunSpec with Matchers with OptionValues with BeforeAndAfterEach {
   private implicit object Users extends MockUserStore
   private implicit object Groups extends MockOptimizedGroupStore
 
   private val urlRoot = "https://host.local/scim/v2"
-  private val base = URI.create(urlRoot)
   private val api = RestApi[Id](UrlConfig(urlRoot))
-
   private val root: Path = Seq.empty
 
   override def beforeEach(): Unit = {
@@ -33,382 +40,598 @@ class OneLoginClientSpec extends AnyFunSpec with Matchers with OptionValues with
     Groups.content = Seq.empty
   }
 
-  describe("client OneLogin") {
-    val user1 = User(User.Root(
-      userName = "hans.mueller",
-      id = Some("a-id-1"),
-      meta = Some(User.userMeta("a-id-1").resolveLocation(base)),
-    ))
-    val user1b = User(User.Root(
-      userName = "hans.mueller",
-      id = user1.id,
-      displayName = Some("Mülli"),
-      meta = Some(User.userMeta("a-id-1").resolveLocation(base)),
-    ))
-    val user2 = User(User.Root(
-      userName = "peter.meier",
-      id = Some("a-id-2"),
-      meta = Some(User.userMeta("a-id-1").resolveLocation(base)),
-    ))
-    val group1 = Group(Group.Root(
-      displayName = "Group A",
-      id = Some("g-a"),
-      meta = Some(Group.groupMeta("g-a").resolveLocation(base)),
-    ))
-    val group2 = Group(Group.Root(
-      displayName = "Group B",
-      id = Some("g-b"),
-      meta = Some(Group.groupMeta("g-b").resolveLocation(base)),
-    ))
+  private def json(s: String): Json = parse(s).value
 
-    it("should activate") {
-      Users.content = Seq(user1, user2)
-      val r = api.user.get(root, Map("filter" -> "userName eq \"never-existing-user\""))
-      r.status should be(200)
-      val body = r.body.value
-      body.asObject.value.values.exists(_.isNull) should be(false)
-      body.hcursor.downField("startIndex").succeeded should be(false)
-      body.hcursor.downField("itemsPerPage").succeeded should be(false)
-      body.hcursor.downField("Resources").focus.value.asArray.value shouldBe empty
-      val lr = r.body.value.as[ListResponse].value
-      lr.totalResults should be(0)
-      lr.Resources shouldBe empty
-    }
+  private def statusOkOrNoContent(r: Response): Unit = {
+    r.status should (be(204) or be(200))
+    ()
+  }
 
-    it("should load existing groups") {
-      Groups.content = Seq(group1, group2)
-      val r = api.group.get(root, Map("count" -> "100", "startIndex" -> "1"))
-      r.status should be(200)
-      val lr = r.body.value.as[ListResponse].value
-      lr.totalResults should be(2)
-      val res = lr.Resources
-      res should have size 2
-      val g1 = res.head.as[Group].value
-      g1.rootOrDefault.displayName should be("Group A")
-      g1.id.value should be("g-a")
-      val g2 = res(1).as[Group].value
-      g2.rootOrDefault.displayName should be("Group B")
-      g2.id.value should be("g-b")
-    }
+  private def createUser(
+    userName: String = "jbibinka2@example.com",
+    givenName: String = "Justin",
+    familyName: String = "Bibinka",
+    displayName: String = "jbibinka",
+    nickName: String = "Bibi2",
+    title: String = "Director of Sanging",
+    extra: String = "",
+  ): User = {
+    val r = api.user.post(
+      root,
+      Map.empty,
+      body = json(
+        s"""{
+          |"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+          |"externalId": "",
+          |"userName": "$userName",
+          |"nickName": "$nickName",
+          |"name": {"givenName": "$givenName", "familyName": "$familyName"},
+          |"displayName": "$displayName",
+          |"profileUrl": "https://example.app.com/team/justin",
+          |"title": "$title",
+          |"timezone": "Pacific Standard Time",
+          |"active": true,
+          |"emails": [{"value": "$userName", "primary": true}],
+          |"groups": []
+          |$extra
+          |}""".stripMargin
+      ),
+    )
+    r.status should be(201)
+    val user = r.body.value.as[User].value
+    user.id.isDefined should be(true)
+    user
+  }
 
-    it("should create a new user") {
-      Users.content = Seq.empty
+  private def createGroup(displayName: String, membersJson: String = "[]"): Group = {
+    val r = api.group.post(
+      root,
+      Map.empty,
+      body = json(
+        s"""{
+          |"schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+          |"displayName": "$displayName",
+          |"members": $membersJson
+          |}""".stripMargin
+      ),
+    )
+    r.status should be(201)
+    val group = r.body.value.as[Group].value
+    group.id.isDefined should be(true)
+    group
+  }
 
-      // it checks first if the user already exists
-      val r1 = api.user.get(root, Map("filter" -> "userName eq \"hans.mueller\""))
-      r1.status should be(200)
-      r1.body.value.as[ListResponse].value.totalResults should be(0)
+  private def patchAddMember(groupId: String, userId: String): Response =
+    api.group.patch(
+      Seq(groupId),
+      Map.empty,
+      body = json(
+        s"""{
+          |"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+          |"Operations": [{"op": "add", "path": "members", "value": [{"value": "$userId"}]}]
+          |}""".stripMargin
+      ),
+    )
 
-      // Create the user
-      val r2 = api.user.post(
-        root,
-        Map.empty,
-        body = parse(
-          """{"userName":"peter.meier@example.com","name":{"givenName":"Peter","familyName":"Meier"},
-            |"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"emails":[{"primary":true,"type":"work","value":"pm@example.com"}],
-            |"active":true}""".stripMargin
-        ).value,
-      )
-      if r2.status != 204 then {
-        r2.status should be(200)
-        val user = r2.body.value.as[User].value
-        user.id.isDefined should be(true)
-        user.rootOrDefault.userName should be("peter.meier@example.com")
-        Users.content should have size 1
-        Users.content.head.rootOrDefault.userName should be("peter.meier@example.com")
-        ()
+  private def patchRemoveMember(groupId: String, userId: String): Response =
+    api.group.patch(
+      Seq(groupId),
+      Map.empty,
+      body = json(
+        s"""{
+          |"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+          |"Operations": [{"op": "remove", "path": "members", "value": [{"value": "$userId"}]}]
+          |}""".stripMargin
+      ),
+    )
+
+  describe("OneLogin SCIM client") {
+    describe("initial connection") {
+      it("should accept a Get User by userName probe for a non-existent user with an empty list") {
+        val r = api.user.get(root, Map("filter" -> "userName eq \"never-existing-user\""))
+        r.status should be(200)
+        val body = r.body.value
+        body.asObject.value.values.exists(_.isNull) should be(false)
+        val lr = body.as[ListResponse].value
+        lr.totalResults should be(0)
+        lr.Resources shouldBe empty
       }
     }
 
-    it("should create a new user (with a group assigned)") {
-      Users.content = Seq.empty
-      Groups.content = Seq(group1)
-
-      // Check if user exists
-      val r1 = api.user.get(root, Map("filter" -> "userName eq \"hans.mueller\""))
-      r1.status should be(200)
-      r1.body.value.as[ListResponse].value.totalResults should be(0)
-
-      // Create the user
-      val r2 = api.user.post(
-        root,
-        Map.empty,
-        body = parse(
-          """{"userName":"peter.meier@example.com","name":{"givenName":"Peter","familyName":"Meier"},
-            |"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"emails":[{"primary":true,"type":"work","value":"pm@example.com"}],
-            |"active":true}""".stripMargin
-        ).value,
-      )
-      r2.status should be(200)
-      val user = r2.body.value.as[User].value
-      user.id.isDefined should be(true)
-      user.rootOrDefault.userName should be("peter.meier@example.com")
-      Users.content should have size 1
-      Users.content.head.rootOrDefault.userName should be("peter.meier@example.com")
-      val uid = user.id.value
-
-      // Look for groups
-      val r3 = api.group.get(root, Map("count" -> "100", "startIndex" -> "1"))
-      r3.status should be(200)
-      val lr = r3.body.value.as[ListResponse].value
-      lr.totalResults should be(1)
-      lr.Resources.head.as[Group].value should be(group1)
-
-      // Create missing group
-      val r4 = api.group.post(
-        root,
-        Map.empty,
-        body = parse("""{"displayName":"Group C","schemas":["urn:ietf:params:scim:schemas:core:2.0:Group"]}""").value,
-      )
-      r4.status should be(200)
-      val gc = r4.body.value.as[Group].value
-      gc.id.isDefined should be(true)
-      val gcId = gc.id.value
-      gc.rootOrDefault.displayName should be("Group C")
-
-      // Add user to group 1
-      val r5 = api.group.patch(
-        Seq("g-a"),
-        Map.empty,
-        body = parse(
-          s"""{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"value":[{"value":"$uid"}],"op":"add",
-             |"path":"members"}]}""".stripMargin
-        )
-          .value,
-      )
-      if r5.status != 204 then {
-        r5.status should be(200)
-        val g1 = r5.body.value.as[Group].value
-        g1.id should be(group1.id)
-        g1.rootOrDefault.members.value should have size 1
-        g1.rootOrDefault.members.value.head.value should be(uid)
-        ()
-      }
-
-      // Add user to group 2
-      val r6 = api.group.patch(
-        Seq(gcId),
-        Map.empty,
-        body = parse(
-          s"""{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"value":[{"value":"$uid"}],"op":"add",
-             |"path":"members"}]}""".stripMargin
-        )
-          .value,
-      )
-      if r6.status != 204 then {
-        r6.status should be(200)
-        val g2 = r6.body.value.as[Group].value
-        g2.id should be(gc.id)
-        g2.rootOrDefault.members.value should have size 1
-        g2.rootOrDefault.members.value.head.value should be(uid)
-        ()
-      }
-
-      Groups.content should have size 2
-      val tg1 = Groups.content.head
-      tg1.rootOrDefault.displayName should be("Group A")
-      tg1.rootOrDefault.members.value should have size 1
-      tg1.rootOrDefault.members.value.head.value should be(uid)
-      val rg2 = Groups.content(1)
-      rg2.rootOrDefault.displayName should be("Group C")
-      rg2.rootOrDefault.members.value should have size 1
-      rg2.rootOrDefault.members.value.head.value should be(uid)
-    }
-
-    it("should update user") {
-      Users.content = Seq(user1, user2)
-      val r = api.user.put(Seq("a-id-1"), Map.empty, body = user1b.asJson(base))
-      r.status should be(200)
-      r.body.value.as[User].value should be(user1b)
-      // Users.content should have size 2
-      // Users.content.find(_.id == user1.id).value.rootOrDefault.displayName.value should be("Mülli")
-    }
-
-    it("should add a new group to existing user") {
-      Users.content = Seq(user1, user2)
-      Groups.content = Seq(group1)
-
-      // Update user
-      val r1 = api.user.put(Seq("a-id-1"), Map.empty, body = user1.asJson(base))
-      r1.status should be(200)
-      r1.body.value.as[User].value should be(user1)
-
-      // Look for groups
-      val r2 = api.group.get(root, Map("count" -> "100", "startIndex" -> "1"))
-      r2.status should be(200)
-      val lr = r2.body.value.as[ListResponse].value
-      lr.totalResults should be(1)
-      lr.Resources.head.as[Group].value should be(group1)
-
-      // Add user to group
-      val r3 = api.group.patch(
-        Seq("g-a"),
-        Map.empty,
-        body = parse(
-          """{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"value":[{"value":"a-id-1"}],"op":"add",
-            |"path":"members"}]}""".stripMargin
-        )
-          .value,
-      )
-      if r3.status != 204 then {
-        r3.status should be(200)
-        val g = r3.body.value.as[Group].value
-        g.id should be(group1.id)
-        g.rootOrDefault.members.value should have size 1
-        g.rootOrDefault.members.value.head.value should be("a-id-1")
-        ()
-      }
-
-      Groups.content should have size 1
-      val g = Groups.content.head
-      g.id should be(group1.id)
-      g.rootOrDefault.members.value should have size 1
-      g.rootOrDefault.members.value.head.value should be("a-id-1")
-    }
-
-    it("should add a new group to existing user when the group did not exist before") {
-      Users.content = Seq(user1, user2)
-      Groups.content = Seq(group1)
-
-      // Update user
-      val r1 = api.user.put(Seq("a-id-1"), Map.empty, body = user1.asJson(base))
-      r1.status should be(200)
-      r1.body.value.as[User].value should be(user1)
-
-      // Look for groups
-      val r2 = api.group.get(root, Map("count" -> "100", "startIndex" -> "1"))
-      r2.status should be(200)
-      val lr = r2.body.value.as[ListResponse].value
-      lr.totalResults should be(1)
-      lr.Resources.head.as[Group].value should be(group1)
-
-      // Create group
-      val r3 = api.group.post(
-        root,
-        Map.empty,
-        body = parse("""{"displayName":"Group C","schemas":["urn:ietf:params:scim:schemas:core:2.0:Group"]}""").value,
-      )
-      r3.status should be(200)
-      val gc = r3.body.value.as[Group].value
-      gc.id.isDefined should be(true)
-      val gcId = gc.id.value
-      gc.rootOrDefault.displayName should be("Group C")
-
-      // Add user to group
-      val r4 = api.group.patch(
-        Seq(gcId),
-        Map.empty,
-        body = parse(
-          """{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"value":[{"value":"a-id-1"}],"op":"add",
-            |"path":"members"}]}""".stripMargin
-        )
-          .value,
-      )
-      if r4.status != 204 then {
-        r4.status should be(200)
-        val g = r4.body.value.as[Group].value
-        g.id should be(gc.id)
-        g.rootOrDefault.members.value should have size 1
-        g.rootOrDefault.members.value.head.value should be("a-id-1")
-        ()
-      }
-
-      Groups.content should have size 2
-      val g = Groups.content(1)
-      g.id should be(gc.id)
-      g.rootOrDefault.members.value should have size 1
-      g.rootOrDefault.members.value.head.value should be("a-id-1")
-    }
-
-    it("should deactivate user") {
-      Users.content = Seq(user1)
-      Groups.content =
-        Seq(Group(group1.rootOrDefault.copy(members = Some(Seq(Group.Member(user1.id.get), Group.Member(user2.id.get))))))
-
-      // Remove user from group
-      val r1 = api.group.patch(
-        Seq("g-a"),
-        Map.empty,
-        body = parse(
-          s"""{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
-             |"Operations":[{"value":[{"value":"${user1.id.get}"}],"op":"remove","path":"members"}]}""".stripMargin
-        ).value,
-      )
-      if r1.status != 204 then {
-        r1.status should be(200)
-        Group(r1.body.value).rootOrDefault.members should be(None)
-        ()
-      }
-
-      // Set user to inactive
-      val r2 = api.user.put(
-        Seq(user1.id.get),
-        Map.empty,
-        body = User(user1.rootOrDefault.copy(active = Some(false))).asJson(base),
-      )
-      r2.status should be(200)
-      User(r2.body.value).rootOrDefault.active should be(Some(false))
-
-      Users.content should have size 1
-      Users.content.head should be(User(r2.body.value))
-      Groups.content should have size 1
-      Groups.content.head.rootOrDefault.members should be(Some(Seq(Group.Member(user2.id.get))))
-    }
-
-    it("should delete user") {
-      Users.content = Seq(user1)
-      Groups.content = Seq(Group(group1.rootOrDefault.copy(members = Some(Seq(Group.Member(user1.id.get))))))
-
-      // Remove user from group
-      val r1 = api.group.patch(
-        Seq("g-a"),
-        Map.empty,
-        body = parse(
-          s"""{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
-             |"Operations":[{"value":[{"value":"${user1.id.get}"}],"op":"remove","path":"members"}]}""".stripMargin
-        ).value,
-      )
-      if r1.status != 204 then {
-        r1.status should be(200)
-        Group(r1.body.value).rootOrDefault.members should be(None)
-        ()
-      }
-
-      // Delete user (guessed)
-      val r2 = api.user.delete(Seq(user1.id.get), Map.empty)
-      r2.status should be(204)
-
-      Users.content should have size 0
-      Groups.content should have size 1
-      Groups.content.head.rootOrDefault.members.getOrElse(Nil) should have size 0
-    }
-
-    it("should sync users (with correct paging)") {
-      def mkUser(i: Int) = User(User.Root(userName = s"user-$i", id = Some(s"user-$i")))
-
-      val count = 500
-      Users.content = (1 to count).map(mkUser).toList
-
-      // Get users
-      def getThem(pos: Int = 1, pageSize: Int = 100): Seq[User] = {
-        val r = api.user.get(root, Map("count" -> pageSize.toString, "startIndex" -> pos.toString))
+    describe("Get User by userName") {
+      it("should return the matching user when the user exists") {
+        val created = createUser(userName = "ttoure@example.com", nickName = "Titi")
+        val r = api.user.get(root, Map("filter" -> "userName eq \"ttoure@example.com\""))
         r.status should be(200)
         val lr = r.body.value.as[ListResponse].value
-        val start = lr.startIndex.getOrElse(1)
-        start should be(pos)
-        lr.itemsPerPage.value should be(pageSize)
-        lr.totalResults should be(count)
-        val es = lr.Resources.map(User.apply)
-        if start + es.size < lr.totalResults then es ++ getThem(start + es.size, pageSize)
-        else es
+        lr.totalResults should be(1)
+        val user = lr.Resources.head.as[User].value
+        user.id.value should be(created.id.value)
+        user.rootOrDefault.userName should be("ttoure@example.com")
+        user.rootOrDefault.nickName.value should be("Titi")
       }
 
-      val r = getThem()
-      r should have size count
-      (1 to count).foreach { i =>
-        r(i - 1).rootOrDefault.userName should be(s"user-$i")
+      it("should return an empty Resources array when the user does not exist") {
+        createUser()
+        val r = api.user.get(root, Map("filter" -> "userName eq \"missing@example.com\""))
+        r.status should be(200)
+        val lr = r.body.value.as[ListResponse].value
+        lr.totalResults should be(0)
+        lr.Resources shouldBe empty
+      }
+    }
+
+    describe("Create User") {
+      it("should create from the documented OneLogin payload and return 201 with an immutable id") {
+        val user = createUser()
+        val rootUser = user.rootOrDefault
+        rootUser.userName should be("jbibinka2@example.com")
+        rootUser.nickName.value should be("Bibi2")
+        rootUser.name.value.givenName.value should be("Justin")
+        rootUser.name.value.familyName.value should be("Bibinka")
+        rootUser.displayName.value should be("jbibinka")
+        rootUser.title.value should be("Director of Sanging")
+        rootUser.timezone.value should be("Pacific Standard Time")
+        rootUser.active.value should be(true)
+        rootUser.emails.value.head.value.value should be("jbibinka2@example.com")
+        rootUser.emails.value.head.primary.value should be(true)
+        Users.content should have size 1
+      }
+
+      it("should round-trip Core schema fields including formatted name") {
+        val r = api.user.post(
+          root,
+          Map.empty,
+          body = json(
+            """{
+              |"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+              |"userName": "core@example.com",
+              |"name": {"givenName": "Taylor", "familyName": "Toure", "formatted": "Taylor Toure"},
+              |"active": true
+              |}""".stripMargin
+          ),
+        )
+        r.status should be(201)
+        val name = r.body.value.as[User].value.rootOrDefault.name.value
+        name.givenName.value should be("Taylor")
+        name.familyName.value should be("Toure")
+        name.formatted.value should be("Taylor Toure")
+      }
+
+      it("should round-trip Enterprise attributes (email, title, department, manager)") {
+        val r = api.user.post(
+          root,
+          Map.empty,
+          body = json(
+            """{
+              |"schemas": [
+              |  "urn:ietf:params:scim:schemas:core:2.0:User",
+              |  "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"
+              |],
+              |"userName": "ent@example.com",
+              |"name": {"givenName": "Taylor", "familyName": "Toure", "formatted": "Taylor Toure"},
+              |"emails": [{"value": "ent@example.com", "type": "work", "primary": true}],
+              |"title": "Director of Swagger",
+              |"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User": {
+              |  "department": "Engineering",
+              |  "manager": {"value": "mgr-1", "displayName": "Ada Lovelace"}
+              |}
+              |}""".stripMargin
+          ),
+        )
+        r.status should be(201)
+        val user = r.body.value.as[User].value.rootOrDefault
+        user.title.value should be("Director of Swagger")
+        user.emails.value.head.`type`.value should be("work")
+        val ent = user.enterprise.value
+        ent.department.value should be("Engineering")
+        ent.manager.value.value should be("mgr-1")
+        ent.manager.value.displayName.value should be("Ada Lovelace")
+      }
+
+      it("should round-trip custom schema attributes") {
+        val r = api.user.post(
+          root,
+          Map.empty,
+          body = json(
+            """{
+              |"schemas": [
+              |  "urn:ietf:params:scim:schemas:core:2.0:User",
+              |  "urn:scim:my:custom:schema"
+              |],
+              |"userName": "custom@example.com",
+              |"name": {"givenName": "Vi", "familyName": "Emacs"},
+              |"urn:scim:my:custom:schema": {
+              |  "vi_or_emacs": "emacs",
+              |  "tabs_or_spaces": "spaces"
+              |}
+              |}""".stripMargin
+          ),
+        )
+        r.status should be(201)
+        val ext = r.body.value.hcursor.downField("urn:scim:my:custom:schema")
+        ext.downField("vi_or_emacs").as[String].toOption.value should be("emacs")
+        ext.downField("tabs_or_spaces").as[String].toOption.value should be("spaces")
+      }
+
+      it("should round-trip optional phoneNumbers and locale") {
+        val r = api.user.post(
+          root,
+          Map.empty,
+          body = json(
+            """{
+              |"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+              |"userName": "phone@example.com",
+              |"locale": "en-US",
+              |"phoneNumbers": [{"value": "+1-555-0100", "type": "work"}],
+              |"active": true
+              |}""".stripMargin
+          ),
+        )
+        r.status should be(201)
+        val user = r.body.value.as[User].value.rootOrDefault
+        user.locale.map(_.toLanguageTag).value should be("en-US")
+        user.phoneNumbers.value.head.value.value should be("+1-555-0100")
+      }
+
+      it("should return 409 uniqueness when creating a duplicate userName") {
+        createUser()
+        val r = api.user.post(
+          root,
+          Map.empty,
+          body = json(
+            """{
+              |"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+              |"userName": "jbibinka2@example.com",
+              |"name": {"givenName": "Justin", "familyName": "Bibinka"},
+              |"active": true
+              |}""".stripMargin
+          ),
+        )
+        r.status should be(409)
+        r.body.value.hcursor.downField("scimType").as[String].toOption.value should be("uniqueness")
+      }
+    }
+
+    describe("Get User by ID") {
+      it("should return 200 with the user payload including id and location") {
+        val created = createUser(userName = "hgolightly@example.com", nickName = "hollyg", displayName = "hollyg")
+        val id = created.id.value
+        val r = api.user.get(Seq(id), Map.empty)
+        r.status should be(200)
+        val user = r.body.value.as[User].value
+        user.id.value should be(id)
+        user.rootOrDefault.userName should be("hgolightly@example.com")
+        user.rootOrDefault.nickName.value should be("hollyg")
+        r.body.value.hcursor.downField("meta").downField("location").as[String].toOption.value should
+          include(s"/Users/$id")
+      }
+
+      it("should return 404 for an unknown id") {
+        val r = api.user.get(Seq("missing-id"), Map.empty)
+        r.status should be(404)
+      }
+    }
+
+    describe("Update User") {
+      it("should PUT profile updates without an id in the body") {
+        val created = createUser(userName = "taylor.toure@example.com", nickName = "Titi")
+        val id = created.id.value
+        val r = api.user.put(
+          Seq(id),
+          Map.empty,
+          body = json(
+            """{
+              |"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+              |"externalId": "",
+              |"userName": "taylor.toure@example.com",
+              |"nickName": "Titi",
+              |"name": {"givenName": "Taylor", "familyName": "Toure"},
+              |"displayName": "ttoure",
+              |"profileUrl": "https://example.app.com/team/taylor",
+              |"title": "Director of Swagger",
+              |"timezone": "Pacific Standard Time",
+              |"active": true,
+              |"emails": [{"value": "ttoure@example.com", "primary": true}],
+              |"groups": []
+              |}""".stripMargin
+          ),
+        )
+        r.status should be(200)
+        val user = r.body.value.as[User].value
+        user.id.value should be(id)
+        val rootUser = user.rootOrDefault
+        rootUser.userName should be("taylor.toure@example.com")
+        rootUser.displayName.value should be("ttoure")
+        rootUser.title.value should be("Director of Swagger")
+        rootUser.emails.value.head.value.value should be("ttoure@example.com")
+      }
+
+      it("should suspend a user with PUT active:false") {
+        val created = createUser()
+        val id = created.id.value
+        val r = api.user.put(
+          Seq(id),
+          Map.empty,
+          body = json(
+            s"""{
+              |"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+              |"id": "$id",
+              |"userName": "jbibinka2@example.com",
+              |"active": false
+              |}""".stripMargin
+          ),
+        )
+        r.status should be(200)
+        r.body.value.as[User].value.rootOrDefault.active.value should be(false)
+        Users.content.head.rootOrDefault.active.value should be(false)
+      }
+    }
+
+    describe("Get Groups") {
+      it("should list groups with members and displayName") {
+        val user = createUser(userName = "adminatrix@example.com", displayName = "Adminatrix")
+        val group = createGroup("Admins", membersJson = s"""[{"value":"${user.id.value}","display":"Adminatrix"}]""")
+        createGroup("Default")
+
+        val r = api.group.get(root, Map("count" -> "100", "startIndex" -> "1"))
+        r.status should be(200)
+        val lr = r.body.value.as[ListResponse].value
+        lr.totalResults should be(2)
+        val names = lr.Resources.map(_.as[Group].value.rootOrDefault.displayName)
+        names should contain allOf ("Admins", "Default")
+        val admins = lr.Resources.map(_.as[Group].value).find(_.id.contains(group.id.value)).value
+        admins.rootOrDefault.members.value.map(_.value) should contain(user.id.value)
+      }
+    }
+
+    describe("Create Group") {
+      it("should create a group with empty members and return 201 with an immutable id") {
+        val group = createGroup("Contractors")
+        group.rootOrDefault.displayName should be("Contractors")
+        Groups.content should have size 1
+      }
+
+      it("should reject a duplicate displayName") {
+        createGroup("Contractors")
+        val r = api.group.post(
+          root,
+          Map.empty,
+          body = json(
+            """{
+              |"schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+              |"displayName": "Contractors",
+              |"members": []
+              |}""".stripMargin
+          ),
+        )
+        r.status should be(409)
+      }
+    }
+
+    describe("Patch Group") {
+      it("should add a member and accept 204 No Content") {
+        val user = createUser()
+        val group = createGroup("Contractors")
+        val r = patchAddMember(group.id.value, user.id.value)
+        statusOkOrNoContent(r)
+        Groups.content.head.rootOrDefault.members.value.map(_.value) should contain(user.id.value)
+      }
+
+      it("should remove a member with op remove on path members") {
+        val user = createUser()
+        val group = createGroup("Contractors")
+        patchAddMember(group.id.value, user.id.value)
+        val r = patchRemoveMember(group.id.value, user.id.value)
+        statusOkOrNoContent(r)
+        Groups.content.head.rootOrDefault.members.getOrElse(Nil).map(_.value) should not contain user.id.value
+      }
+    }
+
+    describe("Delete User") {
+      it("should return 204 and 404 for subsequent GET by id") {
+        val user = createUser()
+        val id = user.id.value
+        val r = api.user.delete(Seq(id), Map.empty)
+        r.status should be(204)
+
+        api.user.get(Seq(id), Map.empty).status should be(404)
+
+        val listed = api.user.get(root, Map("filter" -> s"""userName eq "${user.rootOrDefault.userName}""""))
+        listed.status should be(200)
+        listed.body.value.as[ListResponse].value.totalResults should be(0)
+      }
+    }
+
+    describe("Get Users pagination") {
+      it("should honor count and startIndex (1-based)") {
+        (1 to 5).foreach { i =>
+          createUser(userName = s"user$i@example.com", givenName = s"U$i", displayName = s"U$i")
+        }
+        val r = api.user.get(root, Map("count" -> "2", "startIndex" -> "3"))
+        r.status should be(200)
+        val lr = r.body.value.as[ListResponse].value
+        lr.totalResults should be(5)
+        lr.Resources should have size 2
+        lr.startIndex.value should be(3)
+        lr.itemsPerPage.value should be(2)
+      }
+    }
+
+    describe("documented provisioning flows") {
+      it("should create a user after an empty userName lookup") {
+        val lookup = api.user.get(root, Map("filter" -> "userName eq \"hans.mueller\""))
+        lookup.status should be(200)
+        lookup.body.value.as[ListResponse].value.totalResults should be(0)
+
+        val created = api.user.post(
+          root,
+          Map.empty,
+          body = json(
+            """{
+              |"userName": "peter.meier@example.com",
+              |"name": {"givenName": "Peter", "familyName": "Meier"},
+              |"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+              |"emails": [{"primary": true, "type": "work", "value": "pm@example.com"}],
+              |"active": true
+              |}""".stripMargin
+          ),
+        )
+        created.status should be(201)
+        val user = created.body.value.as[User].value
+        user.id.isDefined should be(true)
+        user.rootOrDefault.userName should be("peter.meier@example.com")
+      }
+
+      it("should update an existing user found by userName then GET by id") {
+        val created = createUser(userName = "hans.mueller")
+        val lookup = api.user.get(root, Map("filter" -> "userName eq \"hans.mueller\""))
+        lookup.body.value.as[ListResponse].value.totalResults should be(1)
+        val id = lookup.body.value.as[ListResponse].value.Resources.head.as[User].value.id.value
+
+        val updated = api.user.put(
+          Seq(id),
+          Map.empty,
+          body = json(
+            s"""{
+              |"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+              |"id": "$id",
+              |"userName": "hans.mueller",
+              |"displayName": "Mülli",
+              |"active": true
+              |}""".stripMargin
+          ),
+        )
+        updated.status should be(200)
+        updated.body.value.as[User].value.rootOrDefault.displayName.value should be("Mülli")
+
+        val byId = api.user.get(Seq(id), Map.empty)
+        byId.status should be(200)
+        byId.body.value.as[User].value.id.value should be(created.id.value)
+      }
+
+      it("should create a missing group then patch the user into it, then GET the user") {
+        val user = createUser(userName = "peter.meier@example.com")
+        val uid = user.id.value
+
+        val put = api.user.put(
+          Seq(uid),
+          Map.empty,
+          body = json(
+            s"""{
+              |"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+              |"id": "$uid",
+              |"userName": "peter.meier@example.com",
+              |"active": true,
+              |"groups": []
+              |}""".stripMargin
+          ),
+        )
+        put.status should be(200)
+        put.body.value.as[User].value.rootOrDefault.groups.getOrElse(Nil) shouldBe empty
+
+        val byId = api.user.get(Seq(uid), Map.empty)
+        byId.status should be(200)
+        byId.body.value.as[User].value.rootOrDefault.groups.getOrElse(Nil) shouldBe empty
+
+        val groups = api.group.get(root, Map("count" -> "100", "startIndex" -> "1"))
+        groups.body.value.as[ListResponse].value.totalResults should be(0)
+
+        val group = createGroup("Group C")
+        statusOkOrNoContent(patchAddMember(group.id.value, uid))
+
+        val verify = api.user.get(Seq(uid), Map.empty)
+        verify.status should be(200)
+        Groups.content.head.rootOrDefault.members.value.map(_.value) should contain(uid)
+      }
+
+      it("should patch into an existing group when PUT user does not add groups") {
+        val user = createUser(userName = "hans.mueller")
+        val group = createGroup("Group A")
+        val uid = user.id.value
+
+        val put = api.user.put(
+          Seq(uid),
+          Map.empty,
+          body = json(
+            s"""{
+              |"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+              |"id": "$uid",
+              |"userName": "hans.mueller",
+              |"active": true
+              |}""".stripMargin
+          ),
+        )
+        put.status should be(200)
+
+        val listed = api.group.get(root, Map("count" -> "100", "startIndex" -> "1"))
+        listed.body.value.as[ListResponse].value.totalResults should be(1)
+
+        statusOkOrNoContent(patchAddMember(group.id.value, uid))
+        Groups.content.head.rootOrDefault.members.value.map(_.value) should contain(uid)
+      }
+
+      it("should deactivate by removing group membership then PUT active false") {
+        val user = createUser()
+        val other = createUser(userName = "other@example.com")
+        val group = createGroup(
+          "Group A",
+          membersJson = s"""[{"value":"${user.id.value}"},{"value":"${other.id.value}"}]""",
+        )
+
+        statusOkOrNoContent(patchRemoveMember(group.id.value, user.id.value))
+        Groups.content.head.rootOrDefault.members.value.map(_.value) should contain only other.id.value
+
+        val r = api.user.put(
+          Seq(user.id.value),
+          Map.empty,
+          body = json(
+            s"""{
+              |"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+              |"id": "${user.id.value}",
+              |"userName": "${user.rootOrDefault.userName}",
+              |"active": false
+              |}""".stripMargin
+          ),
+        )
+        r.status should be(200)
+        r.body.value.as[User].value.rootOrDefault.active.value should be(false)
+      }
+
+      it("should delete after removing group membership") {
+        val user = createUser()
+        val group = createGroup("Group A", membersJson = s"""[{"value":"${user.id.value}"}]""")
+        statusOkOrNoContent(patchRemoveMember(group.id.value, user.id.value))
+
+        api.user.delete(Seq(user.id.value), Map.empty).status should be(204)
+        Users.content shouldBe empty
+        Groups.content.head.rootOrDefault.members.getOrElse(Nil) shouldBe empty
+      }
+
+      it("should sync users with paging") {
+        val count = 500
+        Users.content = (1 to count).map { i =>
+          User(User.Root(userName = s"user-$i", id = Some(s"user-$i")))
+        }.toList
+
+        def getThem(pos: Int = 1, pageSize: Int = 100): Seq[User] = {
+          val r = api.user.get(root, Map("count" -> pageSize.toString, "startIndex" -> pos.toString))
+          r.status should be(200)
+          val lr = r.body.value.as[ListResponse].value
+          lr.startIndex.getOrElse(1) should be(pos)
+          lr.itemsPerPage.value should be(pageSize)
+          lr.totalResults should be(count)
+          val es = lr.Resources.map(User.apply)
+          if pos - 1 + es.size < lr.totalResults then es ++ getThem(pos + es.size, pageSize)
+          else es
+        }
+
+        val r = getThem()
+        r should have size count
+        (1 to count).foreach { i =>
+          r(i - 1).rootOrDefault.userName should be(s"user-$i")
+        }
       }
     }
   }
-
 }

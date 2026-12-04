@@ -32,6 +32,7 @@ import ch.linkyard.scim.spi.SpiError.MissingData
 import ch.linkyard.scim.spi.SpiError.UpdateError
 import io.circe.Decoder
 import io.circe.Json
+import io.circe.JsonObject
 import io.circe.syntax.*
 
 import java.net.URI
@@ -45,11 +46,17 @@ private object Helpers:
     def retrieve[F[_]: Applicative, A <: JsonModel](
       subPath: Path,
       base: URI,
+      queryParams: QueryParams = Map.empty,
     )(get: Id => F[Either[DoesNotExist, A]]): Option[F[Response]] =
       subpathToId(subPath).map { id =>
         get(id).map {
           case Right(r) =>
-            Response.ok(r, base)
+            val json = applyAttributeSelection(
+              r.asJson(base),
+              csv(queryParams.get("attributes")),
+              csv(queryParams.get("excludedAttributes")),
+            )
+            Response.okJson(json, locationHeader = r.meta.resolveLocation(base).location)
           case Left(DoesNotExist(id)) =>
             Response.notFound(id)
         }
@@ -74,8 +81,8 @@ private object Helpers:
             count = count,
             sortBy = sortBy,
             sortOrder = sortOrder,
-            attributes = None,
-            excludedAttributes = None,
+            attributes = csv(queryParams.get("attributes")),
+            excludedAttributes = csv(queryParams.get("excludedAttributes")),
           )).left.map(Response.malformedData)
             .map(executeQueryRequest(query, base))
             .fold(Applicative[F].pure, identity)
@@ -93,7 +100,7 @@ private object Helpers:
             .map(create)
             .map(_.map {
               case Right(created) =>
-                Response.ok(created, base)
+                Response.created(created, base)
               case Left(AlreadyExists) =>
                 Response.alreadyExists
               case Left(MalformedData(details)) =>
@@ -193,8 +200,7 @@ private object Helpers:
           case (Some(AttributePath(name, None, None)), OperationType.Remove) if name == attributeName =>
             op.value.flatMap(_.asArray)
               .filter(_.nonEmpty)
-              .flatMap(_.traverse(_.asObject.filter(_.keys.toList == List("value")))) // only support if every value contains only 'value'
-              .flatMap(_.traverse(_.apply("value").flatMap(_.asString))) // and 'value' must be a string
+              .flatMap(_.traverse(j => j.asObject.flatMap(_("value")).flatMap(_.asString)))
               .map(_.map(v => Equal(AttributePath("value", None, None), StringValue(v))))
               .map(_.reduceLeft[AFilter]((a, b) => Filter.Or(a, b)))
               .flatMap(remove(id, _))
@@ -250,7 +256,26 @@ private object Helpers:
           totalResults = result.totalCount,
           startIndex = Some(paging.start).filterNot(_ == 0).map(_ + 1),
           itemsPerPage = paging.maxResults,
-          Resources = result.results.map(_.asJson(base)),
+          Resources = result.results.map(r =>
+            applyAttributeSelection(r.asJson(base), request.attributes, request.excludedAttributes)
+          ),
         )
       }.map(body => Response.okJson(body.asJson))
   }
+
+  private def csv(value: Option[String]): Option[Seq[String]] =
+    value.map(_.split(',').toSeq.map(_.trim).filter(_.nonEmpty)).filter(_.nonEmpty)
+
+  private def applyAttributeSelection(
+    json: Json,
+    attributes: Option[Seq[String]],
+    excludedAttributes: Option[Seq[String]],
+  ): Json =
+    json.asObject.map { obj =>
+      val withoutExcluded = excludedAttributes.getOrElse(Nil).foldLeft(obj)(_.remove(_))
+      attributes.filter(_.nonEmpty) match
+        case Some(incl) =>
+          val keep = (incl ++ Seq("id", "schemas", "meta")).toSet
+          Json.fromJsonObject(JsonObject.fromIterable(withoutExcluded.toList.filter { case (k, _) => keep.contains(k) }))
+        case None => Json.fromJsonObject(withoutExcluded)
+    }.getOrElse(json)

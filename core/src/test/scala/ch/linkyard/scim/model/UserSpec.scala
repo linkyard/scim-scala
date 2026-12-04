@@ -63,11 +63,13 @@ class UserSpec extends AnyFunSpec with Matchers with OptionValues {
       root.userName should be("bjensen@example.com")
       root.id should be(None)
       root.name should be(None)
+      root.externalId.value should be("2819c223-7f76-453a-919d-413861904646")
     }
 
     it("should parse 'userFull'") {
       val root = User(Jsons.userFull).rootOrDefault
       root.id.value should be("2819c223-7f76-453a-919d-413861904646")
+      root.externalId.value should be("701984")
       root.userName should be("bjensen@example.com")
       root.name.get.formatted.value should be("Ms. Barbara J Jensen, III")
       root.name.get.familyName.value should be("Jensen")

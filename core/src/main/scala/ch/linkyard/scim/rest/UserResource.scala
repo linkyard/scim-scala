@@ -12,7 +12,7 @@ import io.circe.Json
 private class UserResource[F[_]: Monad](urlConfig: UrlConfig)(using store: UserStore[F])
     extends Resource[F] {
   override def get(subPath: Path, queryParams: QueryParams): F[Response] =
-    Helpers.Get.retrieve(subPath, urlConfig.base)(store.get)
+    Helpers.Get.retrieve(subPath, urlConfig.base, queryParams)(store.get)
       .orElse(Helpers.Get.search(subPath, queryParams, urlConfig.base)(store.search))
       .getOrElse(Response.notImplemented.pure)
 

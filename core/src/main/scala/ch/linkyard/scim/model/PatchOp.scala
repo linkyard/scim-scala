@@ -1,11 +1,17 @@
 package ch.linkyard.scim.model
 
 import cats.implicits.*
+import ch.linkyard.scim.model.Filter.And
 import ch.linkyard.scim.model.Filter.AttributePath
 import ch.linkyard.scim.model.Filter.AttributeSelector
+import ch.linkyard.scim.model.Filter.BooleanValue
+import ch.linkyard.scim.model.Filter.Comparison
 import ch.linkyard.scim.model.Filter.FilteredAttributePath
+import ch.linkyard.scim.model.Filter.NumberValue
+import ch.linkyard.scim.model.Filter.StringValue
 import ch.linkyard.scim.model.PatchOp.Operation
 import io.circe.Json
+import io.circe.JsonObject
 import io.circe.optics.JsonPath
 import io.circe.optics.JsonPath.*
 
@@ -28,25 +34,15 @@ object PatchOp:
       private[PatchOp] def execute(on: Json, context: OperationContext): Either[String, Json] = context.path match
         case None =>
           addIt(root)(on, context.value)
-        case Some(ap @ AttributePath(name, _, None)) =>
+        case Some(ap @ AttributePath(_, _, None)) =>
           val jsonPath = ap.basePath(context.defaultSchema)
-          if jsonPath.json.isEmpty(on) then {
-            val v = if context.value.isArray then context.value else Json.arr(context.value)
-            on.asObject.map(_.add(name, v))
-              .map(Json.fromJsonObject)
-              .map(Right.apply)
-              .getOrElse(Left("entity must be on object"))
-          } else
-            addIt(ap.basePath(context.defaultSchema))(on, context.value)
-        case Some(ap @ AttributePath(name, _, Some(subattr))) =>
+          if jsonPath.json.isEmpty(on) then addMissing(on, ap, context.value, context.defaultSchema)
+          else addIt(jsonPath)(on, context.value)
+        case Some(ap @ AttributePath(_, _, Some(subattr))) =>
           val jsonPath = ap.basePath(context.defaultSchema)
-          if jsonPath.json.isEmpty(on) then {
-            val v = Json.obj(subattr -> context.value)
-            on.asObject.map(_.add(name, v))
-              .map(Json.fromJsonObject)
-              .map(Right.apply)
-              .getOrElse(Left("entity must be on object"))
-          } else
+          if jsonPath.json.isEmpty(on) then
+            addMissing(on, ap, Json.obj(subattr -> context.value), context.defaultSchema)
+          else
             jsonPath.json.modifyA[EitherString](_.asObject
               .toRight("adding a sub attribute is only supported on complex values")
               .map(o => o.add(subattr, context.value))
@@ -85,7 +81,7 @@ object PatchOp:
           else
             removeFiltered(
               ap.basePath(context.defaultSchema),
-              v => context.value.asArray.map(_.contains(v)).getOrElse(v == context.value),
+              v => matchesPatchElement(v, context.value),
             )(on)
         case Some(ap @ AttributePath(_, _, Some(sub))) =>
           if context.value.isNull then removeOnSub(ap.basePath(context.defaultSchema), sub, _ => true)(on)
@@ -93,7 +89,7 @@ object PatchOp:
             removeOnSub(
               ap.basePath(context.defaultSchema),
               sub,
-              v => context.value.asArray.map(_.contains(v)).getOrElse(v == context.value),
+              v => matchesPatchElement(v, context.value),
             )(on)
         case Some(ap @ FilteredAttributePath(_, filter, _, None)) =>
           removeFiltered(ap.basePath(context.defaultSchema), filter.evaluate(_, context.defaultSchema))(on)
@@ -134,26 +130,52 @@ object PatchOp:
     case object Replace extends OperationType:
       private[PatchOp] def execute(on: Json, context: OperationContext): Either[String, Json] = context.path match
         case None =>
-          val f = root.json.modify(_.deepMerge(context.value))
-          Right(f(on))
+          context.value.asObject match
+            case Some(obj) =>
+              obj.toList.foldLeft[Either[String, Json]](Right(on)) { case (acc, (key, v)) =>
+                acc.flatMap { current =>
+                  Filter.parseAttributeSelector(key) match
+                    case Right(sel) =>
+                      Operation(Replace, Some(sel), Some(v)).applyTo(context.defaultSchema)(current)
+                    case Left(_) =>
+                      Right(current.deepMerge(Json.obj(key -> v)))
+                }
+              }
+            case None =>
+              Right(root.json.modify(_.deepMerge(context.value))(on))
         case Some(ap @ AttributePath(_, _, None)) =>
-          Right(ap.basePath(context.defaultSchema).json.modify(_ => context.value)(on))
+          val jsonPath = ap.basePath(context.defaultSchema)
+          if jsonPath.json.isEmpty(on) then addMissing(on, ap, context.value, context.defaultSchema)
+          else Right(jsonPath.json.modify(_ => context.value)(on))
         case Some(ap @ AttributePath(_, _, Some(sub))) =>
-          replaceOnSub(ap.basePath(context.defaultSchema), sub)(on, context.value)
+          val jsonPath = ap.basePath(context.defaultSchema)
+          if jsonPath.json.isEmpty(on) then addMissing(on, ap, Json.obj(sub -> context.value), context.defaultSchema)
+          else replaceOnSub(jsonPath, sub)(on, context.value)
         case Some(ap @ FilteredAttributePath(_, filter, _, None)) =>
-          replaceOnBaseWithFilter(ap.basePath(context.defaultSchema), filter)(on, context.value)
+          replaceOnBaseWithFilter(ap, filter, context)(on, context.value)
         case Some(ap @ FilteredAttributePath(_, filter, _, Some(sub))) =>
-          replaceOnSubWithFilter(ap.basePath(context.defaultSchema), filter, sub)(on, context.value)
+          replaceOnSubWithFilter(ap, filter, sub, context)(on, context.value)
 
       private def replaceOnBaseWithFilter(
-        jsonPath: JsonPath,
+        ap: FilteredAttributePath,
         filter: Filter,
-      )(on: Json, value: Json): Either[String, Json] =
-        jsonPath.json.modifyA[EitherString](json =>
-          json.asArray.toRight("filter only supported on array values")
-            .map(arr => arr.map(e => if filter.evaluate(e) then value else e))
-            .map(Json.fromValues)
-        )(on)
+        context: OperationContext,
+      )(on: Json, value: Json): Either[String, Json] = {
+        val jsonPath = ap.basePath(context.defaultSchema)
+        if jsonPath.json.isEmpty(on) then
+          elementFromFilter(filter, Map.empty, Some(value)).flatMap(el =>
+            addMissing(on, asAttributePath(ap), Json.arr(el), context.defaultSchema)
+          )
+        else
+          jsonPath.json.modifyA[EitherString] { json =>
+            json.asArray.toRight("filter only supported on array values").flatMap { arr =>
+              if arr.exists(filter.evaluate(_, context.defaultSchema)) then
+                Right(Json.fromValues(arr.map(e => if filter.evaluate(e, context.defaultSchema) then value else e)))
+              else
+                elementFromFilter(filter, Map.empty, Some(value)).map(el => Json.fromValues(arr :+ el))
+            }
+          }(on)
+      }
 
       private def replaceOnSub(jsonPath: JsonPath, sub: String)(on: Json, value: Json): Either[String, Json] =
         jsonPath.json.modifyA[EitherString] { json =>
@@ -167,23 +189,86 @@ object PatchOp:
           )
         }(on)
 
-      private def replaceOnSubWithFilter(jsonPath: JsonPath, filter: Filter, sub: String)(
-        on: Json,
-        value: Json,
-      ): Either[String, Json] = {
+      private def replaceOnSubWithFilter(
+        ap: FilteredAttributePath,
+        filter: Filter,
+        sub: String,
+        context: OperationContext,
+      )(on: Json, value: Json): Either[String, Json] = {
         def update(element: Json): Either[String, Json] =
           element.asObject.map(_.add(sub, value))
             .map(Json.fromJsonObject)
             .map(Right.apply)
             .getOrElse(Left("sub attribute only supported on complex object"))
 
-        jsonPath.json.modifyA[EitherString](json =>
-          json.asArray.toRight("filter only supported on array values")
-            .flatMap(arr => arr.traverse(e => if filter.evaluate(e) then update(e) else Right(e)))
-            .map(Json.fromValues)
-        )(on)
+        val jsonPath = ap.basePath(context.defaultSchema)
+        if jsonPath.json.isEmpty(on) then
+          elementFromFilter(filter, Map(sub -> value), None).flatMap(el =>
+            addMissing(on, asAttributePath(ap), Json.arr(el), context.defaultSchema)
+          )
+        else
+          jsonPath.json.modifyA[EitherString] { json =>
+            json.asArray.toRight("filter only supported on array values").flatMap { arr =>
+              if arr.exists(filter.evaluate(_, context.defaultSchema)) then
+                arr.traverse(e => if filter.evaluate(e, context.defaultSchema) then update(e) else Right(e))
+                  .map(Json.fromValues)
+              else
+                elementFromFilter(filter, Map(sub -> value), None).map(el => Json.fromValues(arr :+ el))
+            }
+          }(on)
       }
+
+      private def asAttributePath(ap: FilteredAttributePath): AttributePath =
+        AttributePath(ap.name, ap.schema, None)
     end Replace
+
+    private def addMissing(on: Json, ap: AttributePath, value: Json, defaultSchema: Schema): Either[String, Json] =
+      on.asObject.toRight("entity must be an object").map { obj =>
+        ap.schema.filter(_ != defaultSchema) match
+          case Some(sch) =>
+            val ext = obj(sch.asString).flatMap(_.asObject).getOrElse(JsonObject.empty)
+            Json.fromJsonObject(obj.add(sch.asString, Json.fromJsonObject(ext.add(ap.name, value))))
+          case None =>
+            Json.fromJsonObject(obj.add(ap.name, value))
+      }
+
+    private def elementFromFilter(
+      filter: Filter,
+      extra: Map[String, Json],
+      whole: Option[Json],
+    ): Either[String, Json] =
+      whole.flatMap(_.asObject).map(o => Json.fromJsonObject(o.deepMerge(JsonObject.fromIterable(extra))))
+        .orElse {
+          equalities(filter).map { fields =>
+            Json.fromFields(fields ++ extra)
+          }
+        }
+        .toRight("filter yielded no match and cannot be treated as add")
+
+    private def equalities(filter: Filter): Option[Map[String, Json]] = filter match
+      case Comparison.Equal(AttributePath(name, _, None), StringValue(v))  => Some(Map(name -> Json.fromString(v)))
+      case Comparison.Equal(AttributePath(name, _, None), BooleanValue(v)) => Some(Map(name -> Json.fromBoolean(v)))
+      case Comparison.Equal(AttributePath(name, _, None), NumberValue(v))  =>
+        Some(Map(name -> Json.fromDoubleOrNull(v)))
+      case And(a, b) =>
+        for
+          x <- equalities(a)
+          y <- equalities(b)
+        yield x ++ y
+      case _ => None
+
+    private def matchesPatchElement(element: Json, patchValue: Json): Boolean =
+      patchValue.asArray match
+        case Some(arr) => arr.exists(matchesOne(element, _))
+        case None      => matchesOne(element, patchValue)
+
+    private def matchesOne(element: Json, patch: Json): Boolean =
+      valueId(patch) match
+        case Some(id) => valueId(element).contains(id)
+        case None     => element == patch
+
+    private def valueId(json: Json): Option[String] =
+      json.asObject.flatMap(_("value")).flatMap(_.asString).orElse(json.asString)
   end OperationType
 
   private case class OperationContext(
@@ -195,12 +280,70 @@ object PatchOp:
 
   case class Operation(op: OperationType, path: Option[AttributeSelector], value: Option[Json]):
     def applyTo(defaultSchema: Schema)(json: Json): Either[String, Json] =
-      val context = OperationContext(
-        path = path,
-        defaultSchema = defaultSchema,
-        value = value.getOrElse(Json.Null),
-        pathRendered = path.map(_.render).getOrElse("/"),
-      )
-      op.execute(json, context)
+      for
+        coerced <- coerceBooleans(path, value.getOrElse(Json.Null))
+        normalized = normalizeManager(path, coerced)
+        context = OperationContext(
+          path = path,
+          defaultSchema = defaultSchema,
+          value = normalized,
+          pathRendered = path.map(_.render).getOrElse("/"),
+        )
+        result <-
+          if isManager(path) && normalized.isNull && op != OperationType.Remove then
+            OperationType.Remove.execute(
+              json,
+              context.copy(value = Json.Null),
+            )
+          else op.execute(json, context)
+      yield result
   end Operation
+
+  private def isBooleanAttribute(path: AttributeSelector): Boolean =
+    val names = path.subAttribute.toSeq :+ path.name
+    names.exists(n => n.equalsIgnoreCase("active") || n.equalsIgnoreCase("primary"))
+
+  private def coerceBool(value: Json): Either[String, Json] =
+    value.asBoolean.map(Json.fromBoolean).map(Right.apply)
+      .orElse(value.asString.map {
+        case s if s.equalsIgnoreCase("true")  => Right(Json.fromBoolean(true))
+        case s if s.equalsIgnoreCase("false") => Right(Json.fromBoolean(false))
+        case other                            => Left(s"invalidValue: '$other' is not a boolean")
+      })
+      .getOrElse(Right(value))
+
+  private def coerceBooleans(path: Option[AttributeSelector], value: Json): Either[String, Json] =
+    path match
+      case Some(p) if isBooleanAttribute(p) => coerceBool(value)
+      case None =>
+        value.asObject match
+          case Some(obj) =>
+            obj.toList.traverse { case (k, v) =>
+              val name = k.split('.').lastOption.getOrElse(k)
+              if name.equalsIgnoreCase("active") || name.equalsIgnoreCase("primary") then
+                coerceBool(v).map(k -> _)
+              else Right(k -> v)
+            }.map(kvs => Json.fromFields(kvs))
+          case None => Right(value)
+      case _ => Right(value)
+
+  private def isManager(path: Option[AttributeSelector]): Boolean =
+    path.exists(p => p.name.equalsIgnoreCase("manager") && p.subAttribute.isEmpty)
+
+  private def normalizeManager(path: Option[AttributeSelector], value: Json): Json =
+    if !isManager(path) then value
+    else if value.isNull || value.asString.contains("") then Json.Null
+    else
+      value.asString.map(id => Json.obj("value" -> Json.fromString(id)))
+        .orElse(value.asArray.flatMap(_.headOption).map(el => normalizeManager(path, el)))
+        .orElse(value.asObject.map { obj =>
+          obj("value").flatMap(_.asString) match
+            case Some("") => Json.Null
+            case _ =>
+              Json.fromJsonObject(obj.filter {
+                case ("$ref", v) if v.isNull => false
+                case _                       => true
+              })
+        })
+        .getOrElse(value)
 end PatchOp

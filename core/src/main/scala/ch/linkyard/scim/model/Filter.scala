@@ -291,9 +291,12 @@ object Filter:
       case (Some(_), filter) => Not(filter)
       case (None, filter)    => filter
     }
-    def valuePath[$: P]: P[ComplexAttributeFilter] = P(attrPath ~ "[" ~/ valFilter ~ "]").map { case (path, filter) =>
-      ComplexAttributeFilter(path, filter)
-    }
+    def valuePath[$: P]: P[ComplexAttributeFilter] =
+      P(attrPath ~ "[" ~/ valFilter ~ "]" ~ (subattr ~ space ~ compareOp ~ space ~ compValue).?).map {
+        case (path, nested, None) => ComplexAttributeFilter(path, nested)
+        case (path, nested, Some((sub, op, value))) =>
+          ComplexAttributeFilter(AttributePath(path.name, path.schema), And(nested, op(AttributePath(sub), value)))
+      }
     def logicalOperator[$: P]: P[(AFilter, AFilter) => LogicalOperation] =
       P(IgnoreCase("and")).map(_ => And.apply) | P(IgnoreCase("or")).map(_ => Or.apply)
 

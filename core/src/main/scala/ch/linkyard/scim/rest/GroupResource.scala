@@ -13,7 +13,7 @@ private class GroupResource[F[_]: Monad](urlConfig: UrlConfig)(using store: Grou
   private def pure[A]: A => F[A] = Monad[F].pure
 
   override def get(subPath: Path, queryParams: QueryParams): F[Response] =
-    Helpers.Get.retrieve(subPath, urlConfig.base)(store.get)
+    Helpers.Get.retrieve(subPath, urlConfig.base, queryParams)(store.get)
       .orElse(Helpers.Get.search(subPath, queryParams, urlConfig.base)(store.search))
       .getOrElse(pure(Response.notImplemented))
 

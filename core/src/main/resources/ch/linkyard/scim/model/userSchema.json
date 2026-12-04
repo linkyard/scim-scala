@@ -7,6 +7,17 @@
   "description": "User Account",
   "attributes": [
     {
+      "name": "externalId",
+      "type": "string",
+      "multiValued": false,
+      "description": "A String that is an identifier for the resource as defined by the provisioning client.",
+      "required": false,
+      "caseExact": true,
+      "mutability": "readWrite",
+      "returned": "default",
+      "uniqueness": "none"
+    },
+    {
       "name": "userName",
       "type": "string",
       "multiValued": false,

@@ -458,6 +458,226 @@ class PatchOpSpec extends AnyFunSpec with Checkers with Matchers with OptionValu
         work.streetAddress.value should be("100 Universal City Plaza")
         work.region.value should be("CA")
       }
+
+      it("should add a singular string without wrapping it in an array") {
+        val patch = patchOp(
+          """
+            |{
+            |  "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            |  "Operations": [{
+            |    "op": "Add",
+            |    "path": "externalId",
+            |    "value": "0a21f0f2-8d2a-4f8e-bf98-7363c4aed4ef"
+            |  }]
+            |}
+            |""".stripMargin
+        )
+        val after = User(patch.applyTo(Schema.User)(Jsons.userMinimal).getOrElse(fail())).rootOrDefault
+        after.externalId.value should be("0a21f0f2-8d2a-4f8e-bf98-7363c4aed4ef")
+      }
+
+      it("should coerce string False for active") {
+        val patch = patchOp(
+          """
+            |{
+            |  "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            |  "Operations": [{
+            |    "op": "Replace",
+            |    "path": "active",
+            |    "value": "False"
+            |  }]
+            |}
+            |""".stripMargin
+        )
+        val after = User(patch.applyTo(Schema.User)(Jsons.userFull).getOrElse(fail())).rootOrDefault
+        after.active.value should be(false)
+      }
+
+      it("should expand pathless replace with dotted and URN keys") {
+        val patch = patchOp(
+          """
+            |{
+            |  "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            |  "Operations": [{
+            |    "op": "replace",
+            |    "value": {
+            |      "displayName": "Bjfe",
+            |      "name.givenName": "Kkom",
+            |      "name.familyName": "Unua",
+            |      "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:employeeNumber": "Aklq"
+            |    }
+            |  }]
+            |}
+            |""".stripMargin
+        )
+        val after = User(patch.applyTo(Schema.User)(Jsons.userFull).getOrElse(fail())).rootOrDefault
+        after.displayName.value should be("Bjfe")
+        after.name.value.givenName.value should be("Kkom")
+        after.name.value.familyName.value should be("Unua")
+        after.enterprise.value.employeeNumber.value should be("Aklq")
+      }
+
+      it("should add work email when filtered replace matches nothing") {
+        val patch = patchOp(
+          """
+            |{
+            |  "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            |  "Operations": [{
+            |    "op": "Replace",
+            |    "path": "emails[type eq \"work\"].value",
+            |    "value": "updatedEmail@microsoft.com"
+            |  }]
+            |}
+            |""".stripMargin
+        )
+        val after = User(patch.applyTo(Schema.User)(Jsons.userMinimal).getOrElse(fail())).rootOrDefault
+        val work = after.emails.value.find(_.`type`.contains("work")).value
+        work.value.value should be("updatedEmail@microsoft.com")
+      }
+
+      it("should remove a group member identified by value ignoring $ref") {
+        val patch = patchOp(
+          """
+            |{
+            |  "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            |  "Operations": [{
+            |    "op": "Remove",
+            |    "path": "members",
+            |    "value": [{ "$ref": null, "value": "c3a26dd3-27a0-4dec-a2ac-ce211e105f97" }]
+            |  }]
+            |}
+            |""".stripMargin
+        )
+        val after = Group(patch.applyTo(Schema.Group)(Jsons.group2).getOrElse(fail())).rootOrDefault
+        after.members.value.map(_.value) should not contain "c3a26dd3-27a0-4dec-a2ac-ce211e105f97"
+        after.members.value.map(_.value) should contain("2819c223-7f76-...413861904646")
+      }
+
+      it("should add nickName as a singular string (Entra default Add)") {
+        val patch = patchOp(
+          """
+            |{
+            |  "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            |  "Operations": [{
+            |    "op": "Add",
+            |    "path": "nickName",
+            |    "value": "Babs"
+            |  }]
+            |}
+            |""".stripMargin
+        )
+        val after = User(patch.applyTo(Schema.User)(Jsons.userMinimal).getOrElse(fail())).rootOrDefault
+        after.nickName.value should be("Babs")
+      }
+
+      it("should coerce string True for active") {
+        val patch = patchOp(
+          """
+            |{
+            |  "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            |  "Operations": [{
+            |    "op": "Replace",
+            |    "path": "active",
+            |    "value": "True"
+            |  }]
+            |}
+            |""".stripMargin
+        )
+        val after = User(patch.applyTo(Schema.User)(Jsons.userMinimal).getOrElse(fail())).rootOrDefault
+        after.active.value should be(true)
+      }
+
+      it("should reject a non-boolean string for active") {
+        val patch = patchOp(
+          """
+            |{
+            |  "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            |  "Operations": [{
+            |    "op": "Replace",
+            |    "path": "active",
+            |    "value": "maybe"
+            |  }]
+            |}
+            |""".stripMargin
+        )
+        patch.applyTo(Schema.User)(Jsons.userMinimal).isLeft should be(true)
+      }
+
+      it("should normalize manager from a bare string and clear on empty string") {
+        val add = patchOp(
+          """
+            |{
+            |  "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            |  "Operations": [{"op":"Add","path":"manager","value":"00aa00aa-bb11-cc22-dd33-44ee44ee44ee"}]
+            |}
+            |""".stripMargin
+        )
+        val withManager = add.applyTo(Schema.User)(Jsons.userMinimal).getOrElse(fail())
+        withManager.hcursor.downField("manager").downField("value").as[String].toOption.value should
+          be("00aa00aa-bb11-cc22-dd33-44ee44ee44ee")
+
+        val clear = patchOp(
+          """
+            |{
+            |  "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            |  "Operations": [{"op":"Replace","path":"manager","value":""}]
+            |}
+            |""".stripMargin
+        )
+        val after = clear.applyTo(Schema.User)(withManager).getOrElse(fail())
+        after.hcursor.downField("manager").succeeded should be(false)
+      }
+
+      it("should remove a group member via filtered path (aadOptscim062020)") {
+        val patch = patchOp(
+          """
+            |{
+            |  "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            |  "Operations": [{
+            |    "op": "remove",
+            |    "path": "members[value eq \"c3a26dd3-27a0-4dec-a2ac-ce211e105f97\"]"
+            |  }]
+            |}
+            |""".stripMargin
+        )
+        val after = Group(patch.applyTo(Schema.Group)(Jsons.group2).getOrElse(fail())).rootOrDefault
+        after.members.value.map(_.value) should not contain "c3a26dd3-27a0-4dec-a2ac-ce211e105f97"
+        after.members.value.map(_.value) should contain("2819c223-7f76-...413861904646")
+      }
+
+      it("should fail remove with no path") {
+        val patch = patchOp(
+          """
+            |{
+            |  "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            |  "Operations": [{"op":"remove","value":{"active":false}}]
+            |}
+            |""".stripMargin
+        )
+        patch.applyTo(Schema.User)(Jsons.userMinimal).isLeft should be(true)
+      }
+
+      it("should normalize manager add from a one-element array") {
+        val patch = patchOp(
+          """
+            |{
+            |  "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            |  "Operations": [{
+            |    "op": "Add",
+            |    "path": "manager",
+            |    "value": [{
+            |      "$ref": "https://example.com/v2/Users/00aa00aa-bb11-cc22-dd33-44ee44ee44ee",
+            |      "value": "00aa00aa-bb11-cc22-dd33-44ee44ee44ee"
+            |    }]
+            |  }]
+            |}
+            |""".stripMargin
+        )
+        val json = patch.applyTo(Schema.User)(Jsons.userMinimal).getOrElse(fail())
+        json.hcursor.downField("manager").downField("value").as[String].toOption.value should
+          be("00aa00aa-bb11-cc22-dd33-44ee44ee44ee")
+        json.hcursor.downField("manager").focus.value.isArray should be(false)
+      }
     }
   }
 }

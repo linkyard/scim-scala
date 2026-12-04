@@ -50,6 +50,16 @@ class FilterSpec extends AnyFunSpec with Checkers with Matchers {
         val r = parseFilter("userName eq \"bjensen\"")
         r should be(Comparison.Equal(AttributePath("userName"), "bjensen"))
       }
+      it("should parse Entra uniqueness filter emails[type eq work].value") {
+        val r = parseFilter("emails[type eq \"work\"].value eq \"user@contoso.com\"")
+        r should be(ComplexAttributeFilter(
+          AttributePath("emails"),
+          And(
+            Comparison.Equal(AttributePath("type"), "work"),
+            Comparison.Equal(AttributePath("value"), "user@contoso.com"),
+          ),
+        ))
+      }
       it("should parse simple eq filter in parens") {
         val r = parseFilter("(userName eq \"bjensen\")")
         r should be(Comparison.Equal(AttributePath("userName"), "bjensen"))
@@ -462,6 +472,15 @@ class FilterSpec extends AnyFunSpec with Checkers with Matchers {
           .evaluate(Jsons.userMinimal) should be(false)
         parseFilter("bla eq \"urn:ietf:params:scim:schemas:core:2.0:User\"")
           .evaluate(Jsons.userMinimal) should be(false)
+      }
+
+      it("should evaluate Entra uniqueness filter emails[type eq work].value") {
+        parseFilter("emails[type eq \"work\"].value eq \"bjensen@example.com\"")
+          .evaluate(Jsons.userFull) should be(true)
+        parseFilter("emails[type eq \"work\"].value eq \"other@example.com\"")
+          .evaluate(Jsons.userFull) should be(false)
+        parseFilter("emails[type eq \"home\"].value eq \"bjensen@example.com\"")
+          .evaluate(Jsons.userFull) should be(false)
       }
 
       it("should evaluate complex value filter (positive)") {
